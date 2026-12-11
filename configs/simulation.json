@@ -1,0 +1,15 @@
+{
+  "maze": {"rows": 9, "cols": 9},
+  "maze_seeds": [11, 22, 33],
+  "training_seeds": [7, 42, 123],
+  "training": {
+    "episodes": 2500,
+    "max_steps": 300,
+    "alpha": 0.2,
+    "gamma": 0.95,
+    "epsilon_start": 1.0,
+    "epsilon_min": 0.05,
+    "epsilon_decay": 0.995,
+    "wall_penalty": -5.0
+  }
+}

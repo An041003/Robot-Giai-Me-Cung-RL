@@ -1,0 +1,20 @@
+# Cài mặc định: simulator Gymnasium/Pygame + dashboard Streamlit + CV ArUco + dev tools
+# OpenCV contrib includes ArUco; do not install opencv-python alongside it.
+numpy>=1.26,<3
+gymnasium>=1.0,<2
+pygame>=2.5,<3
+opencv-contrib-python>=4.8,<5
+pandas>=2.1,<3
+matplotlib>=3.8,<4
+Pillow>=10,<13
+pyserial>=3.5,<4
+streamlit>=1.41,<2
+
+# Dev / quality gates
+pytest>=8,<10
+ruff>=0.9,<1
+
+# Tùy chọn mở rộng (bỏ comment hoặc cài qua pyproject.toml: pip install -e ".[dqn]" / ".[yolo]")
+# Với PyTorch GPU, chọn wheel theo CUDA/driver tại https://pytorch.org/get-started/locally/
+# torch>=2.3,<3
+# ultralytics>=8.3,<9

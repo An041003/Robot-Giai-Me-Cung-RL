@@ -1,0 +1,17 @@
+{
+  "mode": "virtual_arena",
+  "endpoint_url": "http://127.0.0.1:8765",
+  "serial_port": "",
+  "baud_rate": 115200,
+  "timeout_s": 1.0,
+  "max_speed_ratio": 0.6,
+  "max_pulse_s": 0.6,
+  "settle_time_s": 0.15,
+  "hardware_enabled": false,
+  "command_map": {
+    "FORWARD": "F",
+    "LEFT": "L",
+    "RIGHT": "R",
+    "STOP": "S"
+  }
+}

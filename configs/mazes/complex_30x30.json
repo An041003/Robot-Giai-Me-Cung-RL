@@ -1,0 +1,42 @@
+{
+  "schema_version": 1,
+  "scope": "Synthetic map fixture for PA3 camera/ROI testing; not physical experiment data",
+  "maze_file": "configs/mazes/complex_30x30.txt",
+  "sha256": "28e4565eb32cb323a5c235b471e463305f5286d285cd6eb7dd389508541877f3",
+  "rows": 30,
+  "cols": 30,
+  "seed": 33,
+  "start": [
+    1,
+    1
+  ],
+  "goal": [
+    28,
+    28
+  ],
+  "generation": {
+    "function": "maze_robot.sim.generation.generate_maze",
+    "core_rows": 29,
+    "core_cols": 29,
+    "extension": "Append one wall column and one wall row; replace old G at (27,27) with floor, open (27,28), set G at (28,28). Coordinates are zero-based.",
+    "selection": "Among seeds 42,7,2026,11,22,33,44,55, seed 33 gives the shortest BFS route (90 steps) while retaining 22 turns. Fixture topology selection only."
+  },
+  "validation": {
+    "all_free_cells_connected": true,
+    "outer_wall_closed": true,
+    "free_cells": 393,
+    "wall_cells": 507,
+    "bfs_steps": 90,
+    "bfs_turns": 22
+  },
+  "demo": {
+    "cell_pixels": 40,
+    "robot_marker_pixels": 72,
+    "planner": "bfs",
+    "roi_size": 320,
+    "control_config": "configs/evaluation.json",
+    "synthetic_validation": "artifacts/test_reports/map30x30-cell40-marker72-20261211T162755/summary.json",
+    "policy_status": "No trained 30x30 Q-Learning policy provided",
+    "camera_test_status": "Pending real phone test; no live session restarted"
+  }
+}

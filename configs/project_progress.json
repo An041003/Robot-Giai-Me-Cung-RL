@@ -1,0 +1,86 @@
+{
+  "updated_at": "2026-12-11",
+  "focus": "Phần A: sản phẩm kỹ thuật và bộ số liệu tái lập; Module-first M00–M09 + PA3",
+  "verification_record": "artifacts/test_reports/latest.json",
+  "experiment_manifest": "artifacts/thesis_eval/manifest.json",
+  "milestones": [
+    {
+      "name": "Core và hợp đồng lưới",
+      "module": "M00",
+      "status": "implemented+unit-tested",
+      "detail": "Đã audit MazeMap/Action/step; giữ nguyên core/action/reward, full regression offline."
+    },
+    {
+      "name": "Mô phỏng grid và động học liên tục",
+      "module": "M01",
+      "status": "implemented+unit-tested",
+      "detail": "Generator seed, Gymnasium/Pygame, physics/slip/drift/push/collision/pulse watchdog; Arena tự co cửa sổ vừa desktop 1080p cho map 15×15/ô 48 px. Tham số mô phỏng chưa fit phần cứng."
+    },
+    {
+      "name": "BFS / A* đối chứng",
+      "module": "M02",
+      "status": "implemented+unit-tested",
+      "detail": "Giữ thuật toán hiện có; benchmark cùng map/horizon 300 trên 5×5/7×7/9×9 nhiều seed."
+    },
+    {
+      "name": "Q-Learning và policy",
+      "module": "M03",
+      "status": "implemented+unit-tested",
+      "detail": "45 lượt train riêng map/seed; checkpoint/history, evaluation epsilon=0. Chưa tuyên bố unseen generalization; DQN hoãn."
+    },
+    {
+      "name": "Tái dựng mê cung và calibration",
+      "module": "M04",
+      "status": "implemented+unit-tested",
+      "detail": "4-marker homography/rectification/occupancy. Grid biết trước và start/goal cấu hình; ảnh/tường vật lý chờ kiểm chứng."
+    },
+    {
+      "name": "Định vị ArUco world pose",
+      "module": "M05",
+      "status": "implemented+unit-tested",
+      "detail": "Projective center/heading từ corners, 900 frame render. Đã thêm native ROI: validate bounds/context, cộng offset về full-image trước homography; mất marker yêu cầu global mới và STOP. Unit/browser fixture PASS; accuracy camera thật của ROI và ground truth độc lập chờ đo. YOLO hoãn."
+    },
+    {
+      "name": "Điều khiển an toàn",
+      "module": "M06",
+      "status": "implemented+unit-tested",
+      "detail": "Rule/P controller, STOP missing/stale/invalid pose; motor tuning và tolerance vật lý chưa nghiệm thu."
+    },
+    {
+      "name": "Virtual Arena và vòng kín PA3",
+      "module": "M07",
+      "status": "implemented+unit-tested",
+      "detail": "Frame ArUco feedback, waypoint confirmation, recovery, terminal failure latch; HTTP loopback, chưa robot vật lý."
+    },
+    {
+      "name": "Thực nghiệm, Dashboard và Phone HIL",
+      "module": "M08",
+      "status": "implemented+unit-tested",
+      "detail": "eval-suite/eval-real, recorder/watchdog, UI tiếng Việt và /monitor. Đã thêm FullHD/720p + ROI, byte/timing log và fallback global. 199 tests + 51 subtests, Ruff/Doctor/browser PASS. Benchmark ảnh dựng: detector 6,41×, codec+detect 7,57×, payload giảm 83,89%; không suy ra Wi-Fi/FPS thật."
+    },
+    {
+      "name": "Robot Transport",
+      "module": "M09",
+      "status": "implemented+unit-tested",
+      "detail": "Mock/Shadow/HTTP/Serial có interlock strict bool và safety limits/write timeout. HTTP loopback/Serial stub PASS; firmware/ACK/MCU watchdog thật chờ kiểm chứng."
+    },
+    {
+      "name": "Camera điện thoại và calibration thực",
+      "module": "M04–M05 / PA3",
+      "status": "implemented+unit-tested",
+      "detail": "Camera thật PA3: 15×15 ea2c2d... đến đích 229,718 giây/439 lệnh/5 recovery. Lượt 30×30 ROI 0f799a9c... dùng BFS đến đích 392,797 giây, 870/900 lệnh, 18 recovery; 2274 ROI/16 full, thiếu ID7 15/2290 frame (mỗi lần 1 frame), STOP rồi global fallback; 0 pose ngoài ô. Snapshot Arena sau lượt: STOP đúng đích, lệch tâm 2,97 cm trong tolerance3,5 cm, counter va tường0. Audit phone-20261211-163524-30x30-roi/audit-20261211T095511Z. Chưa có lượt full-only đối chứng, lặp nhiều lượt, ground truth đồng bộ hoặc policy RL30×30; robot vật lý vẫn tắt."
+    },
+    {
+      "name": "Robot và Sim-to-Real vật lý",
+      "module": "M06–M09",
+      "status": "planned",
+      "detail": "CHỜ THỰC NGHIỆM: firmware, thông số motor, emergency STOP/watchdog, các lượt chạy thật và matched gap."
+    },
+    {
+      "name": "Nghiệm thu thủ công và video trình diễn",
+      "module": "PGNV nội dung 6",
+      "status": "planned",
+      "detail": "Manual UI/Pygame sign-off và video trình diễn chưa có bằng chứng. Đã chuẩn bị bản thảo báo cáo; số liệu vật lý chờ thực nghiệm. Khảo sát phản hồi người dùng không áp dụng theo xác nhận của GVHD (2026-12-11)."
+    }
+  ]
+}
