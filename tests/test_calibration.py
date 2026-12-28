@@ -220,3 +220,59 @@ class CalibrationTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+# Height compensation tests use an analytic overhead pinhole fixture, not camera measurements.
+def test_marker_height_parallax_geometry_and_legacy_defaults():
+    from dataclasses import replace
+
+    import numpy as np
+    import pytest
+
+    from maze_robot.vision.calibration import (
+        DetectedMarker,
+        compute_homography_world_to_px,
+        marker_to_world_pose,
+    )
+    from maze_robot.vision.localization import PixelPose
+
+    config = CalibrationConfig(1000, 1000, 9, 9, .25,
+                               ((50., 50.), (950., 50.), (950., 950.), (50., 950.)))
+    corrected = replace(config, marker_height_m=.08, camera_height_m=2.40)
+    old = config.to_dict()
+    old.pop('marker_height_m')
+    old.pop('camera_height_m')
+    assert CalibrationConfig.from_dict(old) == config
+    assert CalibrationConfig.from_dict(corrected.to_dict()) == corrected
+    camera_xy = np.array([1.125, 1.125])
+    for true_xy in ([.125, .125], [.125, 2.125], [2.125, .125], [2.125, 2.125], camera_xy):
+        true_square = np.array([[-.04, .04], [.04, .04], [.04, -.04], [-.04, -.04]]) + true_xy
+        observed = camera_xy + (true_square - camera_xy) / (1 - .08 / 2.4)
+        uv = cv2.perspectiveTransform(observed.reshape(-1, 1, 2),
+                                      compute_homography_world_to_px(config)).reshape(-1, 2)
+        center = uv.mean(axis=0)
+        marker = DetectedMarker(7, tuple(map(tuple, uv)), tuple(center),
+                                PixelPose(*center, 0., 7))
+        raw = marker_to_world_pose(marker, config)
+        assert marker_to_world_pose(marker, replace(config, marker_height_m=.08)) == raw
+        assert marker_to_world_pose(marker, replace(config, camera_height_m=2.4)) == raw
+        fixed = marker_to_world_pose(marker, corrected)
+        assert (fixed.x_m, fixed.y_m) == pytest.approx(true_xy, abs=1e-6)
+        assert fixed.theta_rad == pytest.approx(raw.theta_rad, abs=1e-12)
+        pixel_fixed = pixel_pose_to_world(marker.pixel_pose, corrected)
+        assert (pixel_fixed.x_m, pixel_fixed.y_m) == pytest.approx(true_xy, abs=1e-6)
+
+
+def test_marker_height_rejects_invalid_and_nonfinite_values():
+    from dataclasses import replace
+
+    import pytest
+
+    config = CalibrationConfig(100, 100, 5, 5, .25,
+                               ((0., 0.), (99., 0.), (99., 99.), (0., 99.)))
+    for kwargs in ({'marker_height_m': -.01}, {'marker_height_m': math.nan},
+                   {'marker_height_m': math.inf}, {'camera_height_m': 0.},
+                   {'camera_height_m': math.nan}, {'camera_height_m': math.inf},
+                   {'marker_height_m': .08, 'camera_height_m': .08},
+                   {'marker_height_m': .08, 'camera_height_m': .07}):
+        with pytest.raises(ValueError):
+            replace(config, **kwargs)

@@ -17,7 +17,7 @@ import cv2
 import numpy as np
 from PIL import Image, ImageDraw
 
-from maze_robot.control.proportional import Command, Pose2D, decide_control
+from maze_robot.control.proportional import Command, Pose2D, decide_control, normalize_angle
 from maze_robot.core.maze import Action, Cell, MazeMap
 from maze_robot.hardware.transports import TimedCommand
 from maze_robot.integration.hil_display import display_font, display_message
@@ -60,6 +60,10 @@ class ClosedLoopConfig:
     turn_speed_ratio: float = 0.40
     linear_speed_estimate_mps: float = 0.28
     angular_speed_estimate_rps: float = 2.4
+    stall_max_attempts: int = 0
+    stall_min_progress_m: float = 0.015
+    stall_min_turn_rad: float = 0.08
+    backup_pulse_s: float = 0.25
 
     def __post_init__(self) -> None:
         positives = (
@@ -70,6 +74,9 @@ class ClosedLoopConfig:
             self.max_pulse_s,
             self.linear_speed_estimate_mps,
             self.angular_speed_estimate_rps,
+            self.stall_min_progress_m,
+            self.stall_min_turn_rad,
+            self.backup_pulse_s,
         )
         if not all(math.isfinite(v) and v > 0 for v in positives):
             raise ValueError("Positive finite closed-loop parameters required")
@@ -82,6 +89,8 @@ class ClosedLoopConfig:
         if any(type(v) is not int or v < 1 for v in
                (self.max_missing_frames, self.confirm_frames, self.max_commands)):
             raise ValueError("counts must be positive integers")
+        if type(self.stall_max_attempts) is not int or self.stall_max_attempts < 0:
+            raise ValueError("stall_max_attempts must be a non-negative integer")
 
 
 @dataclass(frozen=True)
@@ -213,6 +222,9 @@ class ClosedLoopNavigator:
         self._expected_cell: Cell | None = maze.start
         self._seq = 0
         self._target_confirm_streak = 0
+        self._last_motion_cmd: Command | None = None
+        self._last_motion_pose: tuple[float, float, float] | None = None
+        self._stall_streak = 0
         self.failure_reason: str | None = None
 
     def reset_session(self) -> None:
@@ -230,6 +242,9 @@ class ClosedLoopNavigator:
         self._expected_cell = self.maze.start
         self._seq = 0
         self._target_confirm_streak = 0
+        self._last_motion_cmd = None
+        self._last_motion_pose = None
+        self._stall_streak = 0
         self.failure_reason = None
 
     def emergency_stop(self) -> None:
@@ -247,6 +262,9 @@ class ClosedLoopNavigator:
             est_speed = max(0.05, cfg.linear_speed_estimate_mps * cfg.forward_speed_ratio)
             raw = (distance_m * 0.85) / est_speed
             dur = min(cfg.max_pulse_s, max(cfg.min_pulse_s, raw))
+            return cfg.forward_speed_ratio, dur
+        if command == Command.BACKWARD:
+            dur = min(cfg.max_pulse_s, max(cfg.min_pulse_s, cfg.backup_pulse_s))
             return cfg.forward_speed_ratio, dur
         if command in (Command.LEFT, Command.RIGHT):
             est_omega = max(0.2, cfg.angular_speed_estimate_rps * cfg.turn_speed_ratio)
@@ -399,6 +417,9 @@ class ClosedLoopNavigator:
         if unexpected_cell:
             self.last_target_cell = None
             self._target_confirm_streak = 0
+            self._stall_streak = 0
+            self._last_motion_cmd = None
+            self._last_motion_pose = None
 
         if not self.visited_cells or self.visited_cells[-1] != cell:
             self.visited_cells.append(cell)
@@ -408,6 +429,9 @@ class ClosedLoopNavigator:
         goal_xy = cell_center_world(self.maze, self.maze.goal, self.calibration.cell_size_m)
         dist_to_goal = math.hypot(goal_xy[0] - estimate.x_m, goal_xy[1] - estimate.y_m)
         if cell == self.maze.goal and dist_to_goal <= self.config.position_tolerance_m:
+            self._stall_streak = 0
+            self._last_motion_cmd = None
+            self._last_motion_pose = None
             self.goal_confirm_streak += 1
             if auto_actuate:
                 self.transport.stop()
@@ -446,6 +470,9 @@ class ClosedLoopNavigator:
             if self._target_confirm_streak >= self.config.confirm_frames:
                 pending = None
                 self._target_confirm_streak = 0
+                self._stall_streak = 0
+                self._last_motion_cmd = None
+                self._last_motion_pose = None
         if pending is None:
             next_cell, full_path = plan_next_cell(
                 self.maze, cell, planner=self.planner, q_values=self.q_values
@@ -512,20 +539,48 @@ class ClosedLoopNavigator:
             reason = "command_budget_exceeded"
         else:
             self.state = NavigatorState.NAVIGATING
+            cfg = self.config
+            if (
+                cfg.stall_max_attempts > 0
+                and self._last_motion_pose is not None
+                and self._last_motion_cmd in (Command.FORWARD, Command.LEFT, Command.RIGHT)
+            ):
+                lx, ly, ltheta = self._last_motion_pose
+                if self._last_motion_cmd == Command.FORWARD:
+                    stalled = math.hypot(estimate.x_m - lx, estimate.y_m - ly) < cfg.stall_min_progress_m
+                else:
+                    stalled = abs(normalize_angle(estimate.theta_rad - ltheta)) < cfg.stall_min_turn_rad
+                self._stall_streak = self._stall_streak + 1 if stalled else 0
+
+            if cfg.stall_max_attempts > 0 and self._stall_streak >= cfg.stall_max_attempts:
+                cmd_out = Command.BACKWARD
+                reason = "stuck_backup"
+                self._stall_streak = 0
+                self.recoveries += 1
+                self._last_motion_cmd = Command.BACKWARD
+                self._last_motion_pose = None
+            else:
+                cmd_out = decision.command
+                reason = decision.reason
+                if decision.command in (Command.FORWARD, Command.LEFT, Command.RIGHT):
+                    self._last_motion_cmd = decision.command
+                    self._last_motion_pose = (estimate.x_m, estimate.y_m, estimate.theta_rad)
+                else:
+                    self._last_motion_cmd = None
+                    self._last_motion_pose = None
+
             speed_r, dur_out = self._compute_pulse_duration(
-                decision.command, decision.distance_m, decision.heading_error_rad
+                cmd_out, decision.distance_m, decision.heading_error_rad
             )
             self._seq += 1
             timed = TimedCommand(
-                command=decision.command,
+                command=cmd_out,
                 speed_ratio=speed_r,
                 duration_s=dur_out,
                 seq=self._seq,
             )
             _send_safe_command(self.transport, timed)
             self.commands_sent += 1
-            cmd_out = decision.command
-            reason = decision.reason
             if cmd_out != Command.STOP:
                 self._next_actuate_s = now + dur_out + self.config.settle_time_s
 

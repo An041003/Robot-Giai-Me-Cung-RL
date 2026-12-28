@@ -63,6 +63,8 @@ def main() -> None:
     parser.add_argument("--arena-port", type=int, default=8765)
     parser.add_argument("--roi-size", type=int, default=320)
     parser.add_argument("--roi-full-refresh-ms", type=int, default=2000)
+    parser.add_argument("--board-margin", type=float, default=None,
+                        help="Outward corner-marker center offset in meters")
     args = parser.parse_args()
     address = ipaddress.IPv4Address(args.lan_ip)
     if not address.is_private or address.is_loopback:
@@ -110,6 +112,7 @@ def main() -> None:
         "planner": planner,
         **navigation_source,
         "eval_config": protocol,
+        "board_margin_m": args.board_margin,
         "roi_config": {"window_px":roi_config.window_px,
                        "full_refresh_ms":roi_config.full_refresh_ms,
                        "preview_period_s":roi_config.preview_period_s},
@@ -120,6 +123,7 @@ def main() -> None:
     write_json(args.output / "session.json", provenance)
     session = HilSession(maze, hardware,
                          cell_size_m=protocol["kinematics"]["cell_size_m"],
+                         board_margin_m=args.board_margin,
                          planner=planner, q_values=q_values,
                          closed_loop_config=ClosedLoopConfig(**protocol["control"]),
                          roi_config=roi_config)

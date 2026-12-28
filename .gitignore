@@ -9,6 +9,7 @@ htmlcov/
 .env
 .env.*
 !.env.example
+firmware/**/secrets.h
 artifacts/*
 !artifacts/.gitkeep
 # Experimental datasets, camera logs and thesis files remain local.

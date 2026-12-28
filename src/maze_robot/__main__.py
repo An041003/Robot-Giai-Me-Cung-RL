@@ -136,7 +136,12 @@ def generate(args: argparse.Namespace) -> None:
 
 def train(args: argparse.Namespace) -> None:
     maze = read_maze(args.maze)
-    config = TrainingConfig(episodes=args.episodes, seed=args.seed, max_steps=args.max_steps)
+    config = TrainingConfig(
+        episodes=args.episodes,
+        seed=args.seed,
+        max_steps=args.max_steps,
+        exploring_starts=bool(getattr(args, "exploring_starts", False)),
+    )
     experiment = run_experiment(maze, config)
     if experiment.training is None:
         raise ValueError("Maze has no path; training skipped")
@@ -210,8 +215,13 @@ def arena_cmd(args: argparse.Namespace) -> None:
     marker_pixels = getattr(args, "robot_marker_pixels", 52)
     if not 16 <= marker_pixels <= 512:
         raise ValueError("robot-marker-pixels must be between 16 and 512")
-    dcfg = ArenaDisplayConfig(cell_pixels=args.cell_pixels,
-                              robot_marker_px=marker_pixels)
+    dcfg = ArenaDisplayConfig(
+        cell_pixels=args.cell_pixels,
+        robot_marker_px=marker_pixels,
+        corner_marker_px=getattr(args, "corner_marker_pixels", 72),
+        border_pixels=getattr(args, "border_pixels", 160),
+        board_margin_m=getattr(args, "board_margin", None),
+    )
     print(
         f"[Virtual Robot Arena] Maze {maze.rows}x{maze.cols} | "
         f"HTTP http://{args.host}:{args.port} | [SPACE]Stop [D]Disturb [R]Reset [Q]Quit"
@@ -237,7 +247,9 @@ def hil_server_cmd(args: argparse.Namespace) -> None:
     from maze_robot.hardware.transports import load_hardware_config
     from maze_robot.vision.roi import RoiTrackingConfig
 
-    saved = load_policy(args.policy) if args.policy else None
+    saved = load_policy(
+        args.policy, expected_maze=read_maze(args.maze) if args.maze else None,
+    ) if args.policy else None
     if saved is not None:
         maze = saved.maze
         q_values = saved.training.q_values
@@ -265,6 +277,8 @@ def hil_server_cmd(args: argparse.Namespace) -> None:
         hw_cfg,
         cell_size_m=args.cell_size,
         board_margin_m=args.board_margin,
+        marker_height_m=args.marker_height,
+        camera_height_m=args.camera_height,
         planner=args.planner,
         q_values=q_values,
         closed_loop_config=control_config,
@@ -345,6 +359,8 @@ def main() -> None:
     train_parser.add_argument("--episodes", type=int, default=2500)
     train_parser.add_argument("--seed", type=int, default=42)
     train_parser.add_argument("--max-steps", type=int, default=100)
+    train_parser.add_argument("--exploring-starts", action="store_true",
+                              help="Start half of episodes from random free cells for 100% map coverage")
     train_parser.add_argument("--policy", default="artifacts/policies/demo.json")
     train_parser.add_argument("--output", default="artifacts/experiments")
     eval_parser = sub.add_parser("evaluate", help="Evaluate a saved policy without training")
@@ -363,6 +379,12 @@ def main() -> None:
     arena_parser.add_argument("--cell-pixels", type=int, default=96)
     arena_parser.add_argument("--robot-marker-pixels", type=int, default=52,
                               help="Robot ArUco size on screen; use 72 for phone-camera demos")
+    arena_parser.add_argument("--corner-marker-pixels", type=int, default=72,
+                              help="Corner ArUco size on screen")
+    arena_parser.add_argument("--border-pixels", type=int, default=160,
+                              help="Outer border around the maze grid in pixels")
+    arena_parser.add_argument("--board-margin", type=float, default=None,
+                              help="Outward corner-marker center offset in meters")
     arena_parser.add_argument("--noise", type=float, default=0.0, help="Wheel slip noise std")
     arena_parser.add_argument("--drift", type=float, default=0.0, help="Heading drift rad/m")
     arena_parser.add_argument("--host", default="127.0.0.1")
@@ -377,6 +399,10 @@ def main() -> None:
     hil_parser.add_argument("--seed", type=int)
     hil_parser.add_argument("--cell-size", type=float, default=0.25)
     hil_parser.add_argument("--board-margin", type=float, help="Measured outward corner-marker center offset in meters")
+    hil_parser.add_argument("--marker-height", type=float, default=0.0,
+                            help="Robot marker height in meters; 0 disables parallax compensation")
+    hil_parser.add_argument("--camera-height", type=float,
+                            help="Overhead camera height in meters, greater than marker height")
     hil_parser.add_argument("--planner", choices=("qlearning", "bfs", "astar"), default="qlearning")
     hil_parser.add_argument("--camera", help="Optional fallback IP Webcam URL or webcam index")
     hil_parser.add_argument("--host", default="0.0.0.0")

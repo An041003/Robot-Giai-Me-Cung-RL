@@ -120,6 +120,13 @@ def ensure_self_signed_cert(cert_dir: Path, *, lan_ip: str) -> tuple[Path, Path]
     return cert_path, key_path
 
 
+def _recommended_qlearning_budget(maze: MazeMap) -> tuple[int, int]:
+    cells = maze.rows * maze.cols
+    if cells <= 36:
+        return 1500, 150
+    return min(6000, max(4000, cells * 60)), max(250, cells * 4)
+
+
 class HilSession:
     """Thread-safe controller bridging phone/IP camera frames with M04-M09 Python core."""
 
@@ -130,11 +137,22 @@ class HilSession:
         *,
         cell_size_m: float = 0.25,
         board_margin_m: float | None = None,
+        marker_height_m: float = 0.0,
+        camera_height_m: float | None = None,
         planner: str = "qlearning",
         q_values: dict[tuple[tuple[int, int], int], float] | None = None,
         closed_loop_config: ClosedLoopConfig | None = None,
         roi_config: RoiTrackingConfig | None = None,
+        recordings_dir: str | Path = "artifacts/recordings",
     ) -> None:
+        if not math.isfinite(marker_height_m) or marker_height_m < 0:
+            raise ValueError("marker_height_m must be finite and >= 0")
+        if camera_height_m is not None and (
+            not math.isfinite(camera_height_m) or camera_height_m <= marker_height_m
+        ):
+            raise ValueError("camera_height_m must be finite and > marker_height_m")
+        self.marker_height_m = marker_height_m
+        self.camera_height_m = camera_height_m
         self.maze = maze
         self.roi_config = roi_config or RoiTrackingConfig()
         self.hardware_config = hardware_config
@@ -146,7 +164,10 @@ class HilSession:
         self.planner = planner.lower()
         self.q_values = q_values
         if self.planner == "qlearning" and self.q_values is None:
-            trained = train_q_learning(self.maze, episodes=1500, seed=42, max_steps=150)
+            episodes, max_steps = _recommended_qlearning_budget(self.maze)
+            trained = train_q_learning(
+                self.maze, episodes=episodes, seed=42, max_steps=max_steps,
+            )
             self.q_values = trained.q_values
         self.closed_loop_config = closed_loop_config or ClosedLoopConfig(
             position_tolerance_m=max(.02, cell_size_m*.18),
@@ -195,6 +216,17 @@ class HilSession:
         self._last_overlay_t = 0.0
         self._preview_frame_count = 0
         self._last_transport: dict[str, Any] = {}
+        self.recordings_dir = Path(recordings_dir)
+        self._recording = False
+        self._rec_writer: cv2.VideoWriter | None = None
+        self._rec_fps = 10.0
+        self._rec_size: tuple[int, int] | None = None
+        self._rec_path: Path | None = None
+        self._rec_started_t: float | None = None
+        self._rec_frames_written = 0
+        self._rec_last_frame: np.ndarray | None = None
+        self._last_recording_path: Path | None = None
+        self._latest_overlay_bgr: np.ndarray | None = None
 
     def _invalidate_roi_unlocked(self) -> None:
         self._roi_context = uuid4().hex
@@ -288,6 +320,8 @@ class HilSession:
                 board_margin_m=m,
                 corner_marker_ids=DEFAULT_CORNER_IDS,
                 robot_marker_id=DEFAULT_ROBOT_MARKER_ID,
+                marker_height_m=self.marker_height_m,
+                camera_height_m=self.camera_height_m,
             )
             self.cell_size_m = s
             self.board_margin_m = m
@@ -316,8 +350,12 @@ class HilSession:
             if shortest_path(candidate) is None:
                 raise ValueError("Reconstructed maze has no start-to-goal path")
             self.maze = candidate
+            self.q_values = None  # A reconstructed map invalidates any previous policy.
             if self.planner == "qlearning":
-                trained = train_q_learning(self.maze, episodes=1500, seed=42, max_steps=150)
+                episodes, max_steps = _recommended_qlearning_budget(self.maze)
+                trained = train_q_learning(
+                    self.maze, episodes=episodes, seed=42, max_steps=max_steps,
+                )
                 self.q_values = trained.q_values
             self._rebuild_navigator_unlocked()
             return {"reconstructed": True, "rows": self.maze.rows, "cols": self.maze.cols}
@@ -334,7 +372,10 @@ class HilSession:
                     raise ValueError("Reset before changing planner")
                 self.planner = p
                 if p == "qlearning" and self.q_values is None:
-                    trained = train_q_learning(self.maze, episodes=1500, seed=42, max_steps=150)
+                    episodes, max_steps = _recommended_qlearning_budget(self.maze)
+                    trained = train_q_learning(
+                        self.maze, episodes=episodes, seed=42, max_steps=max_steps,
+                    )
                     self.q_values = trained.q_values
                 if self._run_started_t is None:
                     self._rebuild_navigator_unlocked()
@@ -567,10 +608,21 @@ class HilSession:
                 cv2.rectangle(overlay, (geometry.x, geometry.y),
                     (geometry.x + frame_bgr.shape[1], geometry.y + frame_bgr.shape[0]),
                     (255, 180, 40), 2)
+            self._latest_overlay_bgr = overlay
+            if self._recording:
+                self._write_recording_frame_unlocked(overlay, now)
             # Preview has a separate cadence; control still runs on every fresh ROI.
             if (not is_roi or include_overlay_b64 or
                     now - self._last_overlay_t >= self.roi_config.preview_period_s):
-                ok, encoded = cv2.imencode(".jpg", overlay, [int(cv2.IMWRITE_JPEG_QUALITY), 72])
+                preview_img = overlay
+                if overlay.shape[1] > 960:
+                    scale = 960.0 / overlay.shape[1]
+                    preview_img = cv2.resize(
+                        overlay,
+                        (960, max(1, round(overlay.shape[0] * scale))),
+                        interpolation=cv2.INTER_AREA,
+                    )
+                ok, encoded = cv2.imencode(".jpg", preview_img, [int(cv2.IMWRITE_JPEG_QUALITY), 68])
                 self._latest_overlay_jpeg = encoded.tobytes() if ok else None
                 self._last_overlay_t = now
                 self._preview_frame_count = self._frame_count
@@ -626,6 +678,110 @@ class HilSession:
     def latest_overlay_jpeg(self) -> bytes | None:
         with self._lock:
             return self._latest_overlay_jpeg
+
+    def _open_recording_writer_unlocked(self, frame_bgr: np.ndarray) -> bool:
+        self.recordings_dir.mkdir(parents=True, exist_ok=True)
+        h, w = frame_bgr.shape[:2]
+        stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        candidates = (
+            (self.recordings_dir / f"hil_{stamp}.mp4", "mp4v"),
+            (self.recordings_dir / f"hil_{stamp}.avi", "MJPG"),
+        )
+        for idx, (base_path, fourcc_name) in enumerate(candidates):
+            candidate = base_path
+            if candidate.exists():
+                candidate = base_path.with_name(f"{base_path.stem}_{uuid4().hex[:6]}{base_path.suffix}")
+            writer = cv2.VideoWriter(
+                str(candidate),
+                cv2.VideoWriter_fourcc(*fourcc_name),
+                self._rec_fps,
+                (w, h),
+            )
+            if writer.isOpened():
+                self._rec_writer = writer
+                self._rec_path = candidate
+                self._rec_size = (w, h)
+                return True
+            writer.release()
+            if idx == 0:
+                logger.warning("mp4v codec unavailable; falling back to MJPG AVI")
+        return False
+
+    def _write_recording_frame_unlocked(self, frame_bgr: np.ndarray, now: float) -> None:
+        if not self._recording:
+            return
+        if self._rec_writer is None:
+            if not self._open_recording_writer_unlocked(frame_bgr):
+                self._recording = False
+                self._rec_started_t = None
+                raise OSError("Unable to open video writer")
+        assert self._rec_size is not None and self._rec_writer is not None
+        target_w, target_h = self._rec_size
+        if frame_bgr.shape[1] != target_w or frame_bgr.shape[0] != target_h:
+            frame_out = cv2.resize(frame_bgr, (target_w, target_h))
+        else:
+            frame_out = frame_bgr
+        if self._rec_started_t is None:
+            self._rec_started_t = now
+        elapsed = max(0.0, now - self._rec_started_t)
+        target_count = int(elapsed * self._rec_fps) + 1
+        repeat = max(1, min(20, target_count - self._rec_frames_written))
+        for _ in range(repeat):
+            self._rec_writer.write(frame_out)
+            self._rec_frames_written += 1
+        self._rec_last_frame = frame_out
+
+    def _stop_recording_unlocked(self) -> None:
+        writer = self._rec_writer
+        path = self._rec_path
+        self._recording = False
+        self._rec_writer = None
+        self._rec_size = None
+        self._rec_started_t = None
+        self._rec_last_frame = None
+        if writer is not None:
+            writer.release()
+        if path is not None and path.exists() and path.stat().st_size > 0:
+            self._last_recording_path = path
+        self._rec_path = None
+        self._rec_frames_written = 0
+
+    def start_recording(self) -> dict[str, Any]:
+        with self._lock:
+            if not self._recording:
+                stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+                self._recording = True
+                self._rec_started_t = time.monotonic()
+                self._rec_frames_written = 0
+                self._rec_path = self.recordings_dir / f"hil_{stamp}.mp4"
+                if self._latest_overlay_bgr is not None:
+                    self._write_recording_frame_unlocked(self._latest_overlay_bgr, self._rec_started_t)
+            return self._status_unlocked()
+
+    def stop_recording(self) -> dict[str, Any]:
+        with self._lock:
+            self._stop_recording_unlocked()
+            return self._status_unlocked()
+
+    def toggle_recording(self) -> dict[str, Any]:
+        with self._lock:
+            if self._recording:
+                self._stop_recording_unlocked()
+            else:
+                stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+                self._recording = True
+                self._rec_started_t = time.monotonic()
+                self._rec_frames_written = 0
+                self._rec_path = self.recordings_dir / f"hil_{stamp}.mp4"
+                if self._latest_overlay_bgr is not None:
+                    self._write_recording_frame_unlocked(self._latest_overlay_bgr, self._rec_started_t)
+            return self._status_unlocked()
+
+    def latest_recording_path(self) -> Path | None:
+        with self._lock:
+            if self._last_recording_path is not None and self._last_recording_path.exists():
+                return self._last_recording_path
+            return None
 
     def export_telemetry(self) -> dict[str, Any]:
         with self._lock:
@@ -693,10 +849,20 @@ class HilSession:
                 "preview_frame_count": self._preview_frame_count,
                 "last_transport": dict(self._last_transport),
             },
+            "recording": {
+                "active": self._recording,
+                "frames": self._rec_frames_written,
+                "duration_s": round(time.monotonic() - self._rec_started_t, 1) if (self._recording and self._rec_started_t is not None) else 0.0,
+                "filename": self._rec_path.name if (self._recording and self._rec_path is not None) else None,
+                "last_filename": self._last_recording_path.name if self._last_recording_path is not None else None,
+                "last_path": str(self._last_recording_path) if self._last_recording_path is not None else None,
+            },
         }
 
     def close(self) -> None:
         self.stop_ip_camera()
+        with self._lock:
+            self._stop_recording_unlocked()
         self.emergency_stop()
 
 
@@ -705,131 +871,209 @@ PHONE_HIL_HTML = """<!doctype html>
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width,initial-scale=1" />
-<title>Maze Robot HIL — Phone Controller</title>
+<title>Điều khiển Robot</title>
 <style>
-  :root { --bg:#0f1419; --panel:#171f27; --border:#2a3542; --text:#e8eef5; --muted:#93a4b8;
-          --accent:#22c55e; --warn:#f59e0b; --danger:#ef4444; --blue:#38bdf8; }
+  :root {
+    color-scheme: dark;
+    --bg:#0f1419; --panel:#171f27; --border:#2a3542; --text:#e8eef5; --muted:#93a4b8;
+    --accent:#22c55e; --warn:#f59e0b; --danger:#ef4444; --blue:#38bdf8;
+  }
   * { box-sizing:border-box; font-family:system-ui,-apple-system,sans-serif; }
-  body { margin:0; background:var(--bg); color:var(--text); padding:10px; max-width:560px; margin-inline:auto; }
-  .estop { width:100%; padding:14px; font-size:18px; font-weight:700; border:none; border-radius:8px;
-           background:var(--danger); color:#fff; margin-bottom:10px; cursor:pointer; }
-  .card { background:var(--panel); border:1px solid var(--border); border-radius:8px; padding:10px; margin-bottom:10px; }
-  .row { display:flex; gap:8px; flex-wrap:wrap; align-items:center; }
-  button, select, input { background:#222d38; color:var(--text); border:1px solid var(--border);
-                          border-radius:6px; padding:9px 12px; font-size:14px; }
+  body { margin:0; background:var(--bg); color:var(--text); min-height:100vh; display:flex; flex-direction:column; }
+  header {
+    display:flex; align-items:center; justify-content:space-between; gap:12px;
+    padding:10px 14px; background:var(--panel); border-bottom:1px solid var(--border);
+  }
+  .brand { display:flex; flex-direction:column; gap:2px; min-width:0; }
+  h1 { margin:0; font-size:16px; font-weight:600; line-height:1.2; }
+  .meta { font-size:12px; color:var(--muted); white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+  main {
+    flex:1; display:grid; grid-template-columns:1fr 290px; gap:12px;
+    padding:12px; min-height:0;
+  }
+  .screen-col { display:flex; flex-direction:column; gap:8px; min-width:0; min-height:0; }
+  .viewport {
+    flex:1; min-height:240px; background:#090d11; border:1px solid var(--border);
+    border-radius:8px; display:flex; align-items:center; justify-content:center; overflow:hidden;
+  }
+  .preview { width:100%; height:100%; max-height:calc(100vh - 118px); object-fit:contain; display:block; }
+  .bar {
+    display:flex; align-items:center; justify-content:space-between; gap:12px;
+    font-size:13px; min-height:22px; color:var(--muted);
+  }
+  #msg { color:var(--blue); overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  #recDownload { color:var(--accent); text-decoration:none; font-weight:600; white-space:nowrap; display:none; }
+  #recDownload:hover { text-decoration:underline; }
+  .controls-col { display:flex; flex-direction:column; gap:10px; }
+  .panel {
+    background:var(--panel); border:1px solid var(--border); border-radius:8px;
+    padding:10px; display:flex; flex-direction:column; gap:8px;
+  }
+  .row { display:flex; gap:8px; align-items:center; }
+  .row > * { flex:1; min-width:0; }
+  .row-auto { display:flex; gap:8px; align-items:center; justify-content:space-between; font-size:13px; color:var(--muted); }
+  .check { display:flex; align-items:center; gap:6px; color:var(--text); cursor:pointer; user-select:none; }
+  .check input { width:auto; margin:0; }
+  button, select, input {
+    background:#222d38; color:var(--text); border:1px solid var(--border);
+    border-radius:6px; padding:8px 10px; font-size:13px; transition:background-color 150ms ease, border-color 150ms ease;
+  }
   button { cursor:pointer; font-weight:600; }
+  button:hover { background:#2b3846; }
+  button:focus-visible, select:focus-visible, input:focus-visible { outline:2px solid var(--blue); outline-offset:1px; }
   button.primary { background:var(--accent); color:#07140b; border-color:var(--accent); }
-  button.warn { background:var(--warn); color:#1a1000; border-color:var(--warn); }
-  .preview { width:100%; border-radius:6px; background:#000; display:block; max-height:320px; object-fit:contain; }
-  .grid3 { display:grid; grid-template-columns:repeat(3,1fr); gap:8px; margin-top:8px; }
-  .stats { display:grid; grid-template-columns:repeat(2,1fr); gap:6px; font-size:13px; color:var(--muted); }
-  .stats b { color:var(--text); }
-  .msg { font-size:13px; color:var(--blue); min-height:18px; margin-top:6px; }
+  button.primary:hover { background:#1eb054; }
+  button.danger { background:var(--danger); color:#fff; border-color:var(--danger); }
+  button.danger:hover { background:#dc2626; }
+  button.estop { padding:9px 14px; font-size:13px; font-weight:700; white-space:nowrap; flex-shrink:0; }
+  button.rec-active { background:var(--danger); color:#fff; border-color:var(--danger); }
+  button.rec-active:hover { background:#dc2626; }
+  .dpad { display:grid; grid-template-columns:repeat(3,1fr); gap:6px; }
+  .dpad button { padding:11px 6px; touch-action:none; user-select:none; }
+  .speed-row { display:flex; align-items:center; justify-content:space-between; gap:8px; font-size:12px; color:var(--muted); }
+  .speed-row input { width:72px; padding:5px 8px; }
   video { display:none; }
+  @media (max-width:860px) {
+    main { grid-template-columns:1fr; padding:10px; }
+    .preview { max-height:46vh; }
+    .viewport { min-height:200px; }
+  }
 </style>
 </head>
 <body>
-  <button class="estop" onclick="emergencyStop()">DỪNG KHẨN CẤP</button>
+  <header>
+    <div class="brand">
+      <h1>Điều khiển Robot</h1>
+      <div id="statusLine" class="meta">Đang chờ · 0 FPS · Markers: --</div>
+    </div>
+    <button class="danger estop" onclick="emergencyStop()">DỪNG KHẨN CẤP</button>
+  </header>
 
-  <div class="card">
-    <div class="row">
-      <label>Điều kiện <select id="condition">
-        <option>clean</option><option>slip_drift</option><option>slip_drift_push</option><option>occlusion_push</option>
-      </select></label>
-      <label>Seed lượt <input id="noiseSeed" type="number" value="7" style="width:90px" /></label>
-      <label>Protocol ID <input id="protocolId" aria-label="Protocol ID từ manifest" /></label>
-      <button onclick="saveProtocol()">Lưu protocol trước lượt chạy</button>
-      <a href="/api/export_log" download="hil-run.json" style="color:var(--blue)">Tải log JSON</a>
-      <a href="/api/calibration" download="calibration.json" style="color:var(--blue)">Tải calibration</a>
-    </div>
-  </div>
-  <div class="card">
-    <img id="overlay" class="preview" alt="Camera overlay" />
-    <p class="msg">Khi dùng ROI, ảnh tại đây làm mới ở frame toàn khung. Mở /monitor trên PC để xem vùng tracking cập nhật.</p>
-    <video id="video" playsinline autoplay muted></video>
-    <canvas id="canvas" style="display:none"></canvas>
-    <div class="row" style="margin-top:8px">
-      <button class="primary" onclick="startPhoneCam()">Bật Camera Điện Thoại</button>
-      <button onclick="stopPhoneCam()">Tắt Cam</button>
-      <select id="cameraQuality" aria-label="Chất lượng camera" onchange="stopPhoneCam()">
-        <option value="1080">Full HD (1920×1080)</option>
-        <option value="720">HD (1280×720)</option>
-        <option value="hd">Rõ marker (HD)</option>
-        <option value="low">Tiết kiệm Wi-Fi</option>
-      </select>
-      <label><input id="roiEnabled" type="checkbox" checked> ROI tự động khi AUTO</label>
-      <button onclick="apiPost('/api/calibrate',{})">Hiệu chuẩn 4 góc</button>
-      <button onclick="apiPost('/api/reconstruct',{})">Dựng bản đồ</button>
-    </div>
-    <div id="msg" class="msg">Sẵn sàng — soi camera vào màn hình Virtual Robot Arena.</div>
-  </div>
+  <main>
+    <section class="screen-col">
+      <div class="viewport">
+        <img id="overlay" class="preview" alt="Màn hình camera robot" />
+      </div>
+      <div class="bar">
+        <span id="msg">Sẵn sàng</span>
+        <a id="recDownload" href="/api/recording/latest" download>Tải video</a>
+      </div>
+      <video id="video" playsinline autoplay muted></video>
+      <canvas id="canvas" style="display:none"></canvas>
+    </section>
 
-  <div class="card">
-    <div class="row">
-      <select id="planner" onchange="apiPost('/api/mode',{planner:this.value})">
-        <option value="qlearning">Q-Learning (RL)</option>
-        <option value="bfs">BFS (Baseline)</option>
-        <option value="astar">A* (Baseline)</option>
-      </select>
-      <button class="primary" onclick="apiPost('/api/mode',{auto:true})">Chạy Tự Động</button>
-      <button onclick="apiPost('/api/mode',{auto:false})">Tạm Dừng</button>
-      <button class="warn" onclick="apiPost('/api/disturb',{dtheta_rad:0.55})">Đẩy Lệch</button>
-      <button onclick="apiPost('/api/reset',{reset_arena:true})">Reset</button>
-    </div>
-    <div class="grid3">
-      <div></div>
-      <button onclick="manual('FORWARD')">TIẾN</button>
-      <div></div>
-      <button onclick="manual('LEFT')">TRÁI</button>
-      <button onclick="manual('STOP')">DỪNG</button>
-      <button onclick="manual('RIGHT')">PHẢI</button>
-    </div>
-  </div>
+    <aside class="controls-col">
+      <div class="panel">
+        <div class="row">
+          <button class="primary" onclick="startPhoneCam()">Bật Cam</button>
+          <button onclick="stopPhoneCam()">Tắt Cam</button>
+        </div>
+        <div class="row">
+          <select id="cameraQuality" aria-label="Chất lượng camera" onchange="stopPhoneCam()">
+            <option value="720" selected>720p</option>
+            <option value="1080">1080p</option>
+            <option value="hd">HD 4:3</option>
+            <option value="low">Tiết kiệm</option>
+          </select>
+          <label class="check" style="flex:0 0 auto;"><input id="roiEnabled" type="checkbox" checked />ROI</label>
+        </div>
+        <button id="btnRecord" onclick="toggleRecord()">● Ghi hình</button>
+      </div>
 
-  <div class="card">
-    <div class="stats">
-      <div>Trạng thái: <b id="st_state">Đang chờ</b></div>
-      <div>Lệnh: <b id="st_cmd">Dừng</b></div>
-      <div>Pose: <b id="st_pose">--</b></div>
-      <div>Ô / Đích: <b id="st_cell">--</b></div>
-      <div>Markers: <b id="st_markers">--</b></div>
-      <div>FPS / Trễ: <b id="st_fps">--</b></div>
-      <div>Phục hồi: <b id="st_rec">0</b></div>
-      <div>Chế độ: <b id="st_mode">--</b></div>
-      <div>Ảnh gửi: <b id="st_capture">Toàn khung</b></div>
-    </div>
-  </div>
+      <div class="panel">
+        <select id="planner" aria-label="Thuật toán" onchange="apiPost('/api/mode',{planner:this.value})">
+          <option value="qlearning">Q-Learning (RL)</option>
+          <option value="bfs">BFS (Baseline)</option>
+          <option value="astar">A* (Baseline)</option>
+        </select>
+        <div class="row">
+          <button onclick="apiPost('/api/calibrate',{})">Hiệu chuẩn</button>
+          <button onclick="apiPost('/api/reconstruct',{})">Dựng Map</button>
+        </div>
+        <div class="row">
+          <button class="primary" onclick="stopContinuousDrive(false); apiPost('/api/mode',{auto:true})">Tự động</button>
+          <button onclick="stopContinuousDrive(false); apiPost('/api/mode',{auto:false})">Tạm dừng</button>
+        </div>
+        <button onclick="stopContinuousDrive(false); apiPost('/api/reset',{reset_arena:true})">Reset</button>
+      </div>
 
-  <div class="card">
-    <div class="row">
-      <input id="ipcam" style="flex:1" placeholder="Dự phòng: http://IP:8080/video hoặc 0 (Webcam)" />
-      <button onclick="connectIpCam()">Kết nối Cam</button>
-    </div>
-  </div>
+      <div class="panel">
+        <div class="dpad">
+          <div></div>
+          <button id="btnForward"
+            onpointerdown="startHoldDrive('FORWARD', event)" onpointerup="stopHoldDrive(true)"
+            onpointerleave="stopHoldDrive(true)" onpointercancel="stopHoldDrive(true)"
+            oncontextmenu="return false">TIẾN</button>
+          <div></div>
+          <button id="btnLeft"
+            onpointerdown="startHoldDrive('LEFT', event)" onpointerup="stopHoldDrive(true)"
+            onpointerleave="stopHoldDrive(true)" onpointercancel="stopHoldDrive(true)"
+            oncontextmenu="return false">TRÁI</button>
+          <button class="danger" onclick="manual('STOP')">DỪNG</button>
+          <button id="btnRight"
+            onpointerdown="startHoldDrive('RIGHT', event)" onpointerup="stopHoldDrive(true)"
+            onpointerleave="stopHoldDrive(true)" onpointercancel="stopHoldDrive(true)"
+            oncontextmenu="return false">PHẢI</button>
+          <div></div>
+          <button id="btnBackward"
+            onpointerdown="startHoldDrive('BACKWARD', event)" onpointerup="stopHoldDrive(true)"
+            onpointerleave="stopHoldDrive(true)" onpointercancel="stopHoldDrive(true)"
+            oncontextmenu="return false">LÙI</button>
+          <div></div>
+        </div>
+        <div class="speed-row">
+          <label for="turnSpeed">Tốc độ xoay (W/A/S/D · Space)</label>
+          <input id="turnSpeed" type="number" min="0.15" max="0.65" step="0.05" value="0.40" />
+        </div>
+      </div>
+    </aside>
+  </main>
 
 <script>
-let stream = null, timer = null, busy = false, pollTimer = null;
+let stream = null, timer = null, busy = false, camRunning = false;
 let roiHint = null, roiContext = '', captureAuto = false, captureCalibrated = false;
 let forceFullCapture = true, lastFullCapture = 0, fullRefreshMs = 2000, frameSequence = 0;
+let lastPhoneOverlayAt = 0;
+let recordingActive = false;
 const video = document.getElementById('video');
 const canvas = document.getElementById('canvas');
 const overlay = document.getElementById('overlay');
 const msg = document.getElementById('msg');
+const btnRecord = document.getElementById('btnRecord');
+const recDownload = document.getElementById('recDownload');
 const labels = __HIL_VI_MESSAGES__;
+
 function vi(code) {
   if ((code || '').startsWith('preview:')) return 'Xem trước: ' + vi(code.slice(8));
   return labels[code] || 'Chưa có mô tả';
 }
 function cameraError(e) {
   const messages = {
-    NotAllowedError:'Chưa được cấp quyền camera. Hãy cho phép camera của trang này trong Chrome.',
+    NotAllowedError:'Chưa được cấp quyền camera. Hãy cho phép camera trong Chrome.',
     NotFoundError:'Không tìm thấy camera trên thiết bị.',
-    NotReadableError:'Không mở được camera. Hãy đóng ứng dụng khác đang dùng camera rồi thử lại.',
-    OverconstrainedError:'Camera không hỗ trợ cấu hình yêu cầu. Hãy thử bật lại camera.',
-    SecurityError:'Trình duyệt đang chặn camera. Hãy mở đúng địa chỉ HTTPS của máy tính.',
-    TypeError:'Camera cần HTTPS. Hãy mở đúng địa chỉ HTTPS của máy tính.'
+    NotReadableError:'Không mở được camera. Hãy đóng ứng dụng khác đang dùng camera.',
+    OverconstrainedError:'Camera không hỗ trợ cấu hình yêu cầu.',
+    SecurityError:'Trình duyệt đang chặn camera. Hãy mở bằng HTTPS.',
+    TypeError:'Camera cần HTTPS. Hãy mở đúng địa chỉ HTTPS.'
   };
-  return messages[e.name] || 'Không mở được camera. Hãy kiểm tra quyền camera và kết nối HTTPS.';
+  return messages[e.name] || 'Không mở được camera. Hãy kiểm tra quyền camera và HTTPS.';
+}
+function formatDuration(sec) {
+  const s = Math.max(0, Math.floor(sec || 0));
+  return String(Math.floor(s / 60)).padStart(2, '0') + ':' + String(s % 60).padStart(2, '0');
+}
+function updateRecordUI(rec) {
+  if (!rec) return;
+  recordingActive = Boolean(rec.active);
+  btnRecord.classList.toggle('rec-active', recordingActive);
+  btnRecord.textContent = recordingActive ? `■ Dừng ghi ${formatDuration(rec.duration_s)}` : '● Ghi hình';
+  if (rec.last_filename) {
+    recDownload.style.display = 'inline';
+    recDownload.textContent = 'Tải ' + rec.last_filename;
+    recDownload.download = rec.last_filename;
+  } else {
+    recDownload.style.display = 'none';
+  }
 }
 
 function showStatus(s) {
@@ -842,28 +1086,14 @@ function showStatus(s) {
     roiContext = s.tracking.context_id;
     forceFullCapture = s.tracking.request_full_frame;
     fullRefreshMs = s.tracking.full_refresh_ms;
-    const p = s.tracking.last_transport || {};
-    const area = p.crop_xywh;
-    document.getElementById('st_capture').textContent = (p.kind === 'roi'
-      ? `ROI ${area[2]}×${area[3]}; nền toàn khung ${s.tracking.full_background_age_s}s`
-      : 'Toàn khung') + (p.payload_bytes != null ? ` · ${(p.payload_bytes/1024).toFixed(1)} KB` : '');
   }
   if (s.planner) document.getElementById('planner').value = s.planner;
-  document.getElementById('st_markers').textContent = (s.markers_found || []).join(', ') || 'Không thấy';
-  document.getElementById('st_mode').textContent = (s.auto_mode ? 'TỰ ĐỘNG ' : 'LÁI TAY ') + '(' + vi(s.hardware_mode) + ')';
-  const t = s.telemetry;
-  if (t) {
-    document.getElementById('st_state').textContent = vi(t.state);
-    document.getElementById('st_cmd').textContent = vi(t.command) + ' (' + vi(t.reason) + ')';
-    document.getElementById('st_pose').textContent = t.x_m !== null ? `${t.x_m.toFixed(2)}m, ${t.y_m.toFixed(2)}m, ${(t.theta_rad*180/Math.PI).toFixed(0)}°` : 'Mất marker';
-    document.getElementById('st_cell').textContent = `${t.current_cell || '-'} → ${t.target_cell || '-'}`;
-    document.getElementById('st_fps').textContent = `${s.fps} fps / ${t.latency_ms} ms`;
-    document.getElementById('st_rec').textContent = t.recoveries;
-  } else {
-    document.getElementById('st_state').textContent = 'Đang chờ';
-    document.getElementById('st_cmd').textContent = 'Dừng';
-    document.getElementById('st_fps').textContent = `${s.fps} fps`;
-  }
+  const markers = (s.markers_found || []).join(', ') || '--';
+  const modeText = s.auto_mode ? 'TỰ ĐỘNG' : 'LÁI TAY';
+  const stateText = s.telemetry ? vi(s.telemetry.state) : (s.calibrated ? 'Đã hiệu chuẩn' : 'Chờ');
+  document.getElementById('statusLine').textContent =
+    `${s.fps || 0} FPS · Markers: ${markers} · ${modeText} · ${stateText}`;
+  updateRecordUI(s.recording);
   if (s.safety_error) msg.textContent = 'Đã dừng an toàn: ' + vi(s.safety_error);
   if (s.overlay_b64) overlay.src = 'data:image/jpeg;base64,' + s.overlay_b64;
 }
@@ -873,51 +1103,112 @@ async function apiPost(path, body) {
     const r = await fetch(path, {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(body)});
     const data = await r.json();
     if (!r.ok || data.ok === false) {
-      msg.textContent = 'Lỗi: ' + (data.error_message || 'Không thực hiện được thao tác; hãy kiểm tra camera và kết nối.');
+      msg.textContent = 'Lỗi: ' + (data.error_message || 'Không thực hiện được thao tác.');
       return;
     }
     const success = {
       '/api/calibrate':'Đã hiệu chuẩn bốn góc.', '/api/reconstruct':'Đã dựng bản đồ.',
-      '/api/mode':'Đã cập nhật chế độ điều khiển.', '/api/manual':'Đã gửi lệnh lái tay.',
-      '/api/emergency_stop':'Đã dừng khẩn cấp.', '/api/reset':'Đã đặt lại lượt chạy.',
-      '/api/run_metadata':'Đã lưu điều kiện thực nghiệm.', '/api/disturb':'Đã đẩy lệch robot ảo.',
-      '/api/ip_camera':'Đã kết nối nguồn camera.'
+      '/api/mode':'Đã cập nhật chế độ.', '/api/manual':'Đã gửi lệnh.',
+      '/api/emergency_stop':'Đã dừng khẩn cấp.', '/api/reset':'Đã đặt lại.',
+      '/api/record': (data.recording && data.recording.active) ? 'Đang ghi video...' : 'Đã lưu video.'
     };
-    msg.textContent = success[path] || 'Đã thực hiện thao tác.';
+    msg.textContent = success[path] || 'Đã thực hiện.';
     showStatus(data);
-  } catch { msg.textContent = 'Không kết nối được máy tính. Hãy kiểm tra Wi-Fi và tải lại trang.'; }
+  } catch { msg.textContent = 'Không kết nối được máy tính.'; }
 }
 
-function emergencyStop() { apiPost('/api/emergency_stop', {}); }
-function saveProtocol() {
-  apiPost('/api/run_metadata', {condition:document.getElementById('condition').value,
-    noise_seed:Number(document.getElementById('noiseSeed').value),
-    protocol_id:document.getElementById('protocolId').value.trim()});
+function toggleRecord() { apiPost('/api/record', {action: recordingActive ? 'stop' : 'start'}); }
+function emergencyStop() { stopContinuousDrive(false); apiPost('/api/emergency_stop', {}); }
+
+let driveTimer = null, driveBusy = false, activeDriveCmd = null;
+function setManualButtons(cmd) {
+  const f = document.getElementById('btnForward');
+  const b = document.getElementById('btnBackward');
+  const l = document.getElementById('btnLeft');
+  const r = document.getElementById('btnRight');
+  if (f) f.classList.toggle('primary', cmd === 'FORWARD');
+  if (b) b.classList.toggle('primary', cmd === 'BACKWARD');
+  if (l) l.classList.toggle('primary', cmd === 'LEFT');
+  if (r) r.classList.toggle('primary', cmd === 'RIGHT');
 }
-function manual(cmd) { apiPost('/api/manual', {cmd, speed:0.45, duration_ms:220}); }
-function connectIpCam() {
-  const src = document.getElementById('ipcam').value.trim();
-  if (!src) { msg.textContent = 'Hãy nhập địa chỉ nguồn camera trước.'; return; }
-  apiPost('/api/ip_camera', {source: src});
-  if (!pollTimer) pollTimer = setInterval(pollOverlay, 200);
+function stopContinuousDrive(sendStop = true) {
+  const wasRunning = driveTimer !== null || activeDriveCmd !== null;
+  if (driveTimer !== null) { clearInterval(driveTimer); driveTimer = null; }
+  driveBusy = false;
+  activeDriveCmd = null;
+  setManualButtons(null);
+  if (sendStop && wasRunning) apiPost('/api/manual', {cmd:'STOP', speed:0, duration_ms:0});
 }
-async function pollOverlay() {
+async function sendDriveKeepAlive() {
+  if (driveBusy || !activeDriveCmd) return;
+  const cmd = activeDriveCmd;
+  driveBusy = true;
+  const isTurn = (cmd === 'LEFT' || cmd === 'RIGHT');
+  const turnInput = document.getElementById('turnSpeed');
+  const speed = isTurn ? Math.min(0.65, Math.max(0.15, Number(turnInput ? turnInput.value : 0.40) || 0.40)) : 0.45;
+  const duration_ms = isTurn ? 300 : 350;
   try {
-    const r = await fetch('/api/state');
-    if (r.ok) showStatus(await r.json());
-    overlay.src = '/api/overlay.jpg?t=' + Date.now();
-  } catch {}
+    const r = await fetch('/api/manual', {method:'POST', headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({cmd, speed, duration_ms})});
+    const data = await r.json();
+    if (!r.ok || data.ok === false) {
+      stopContinuousDrive(false);
+      msg.textContent = 'Lỗi: ' + (data.error_message || 'Không gửi được lệnh.');
+      return;
+    }
+    showStatus(data);
+  } catch {
+    stopContinuousDrive(false);
+    msg.textContent = 'Mất kết nối; robot tự dừng theo watchdog.';
+  } finally { driveBusy = false; }
 }
+function startHoldDrive(cmd, ev) {
+  if (ev && ev.preventDefault) ev.preventDefault();
+  if (activeDriveCmd === cmd) return;
+  stopContinuousDrive(false);
+  activeDriveCmd = cmd;
+  setManualButtons(cmd);
+  driveTimer = setInterval(sendDriveKeepAlive, (cmd === 'FORWARD' || cmd === 'BACKWARD') ? 160 : 140);
+  sendDriveKeepAlive();
+}
+function stopHoldDrive(sendStop = true) {
+  if (activeDriveCmd !== null) stopContinuousDrive(sendStop);
+}
+function manual(cmd) {
+  stopContinuousDrive(false);
+  if (cmd === 'STOP') { apiPost('/api/manual', {cmd:'STOP', speed:0, duration_ms:0}); return; }
+  startHoldDrive(cmd);
+}
+document.addEventListener('visibilitychange', () => { if (document.hidden) stopContinuousDrive(true); });
+window.addEventListener('blur', () => { stopContinuousDrive(true); });
+window.addEventListener('beforeunload', () => { stopContinuousDrive(true); });
+document.addEventListener('keydown', (e) => {
+  if (['INPUT','SELECT','TEXTAREA'].includes((e.target && e.target.tagName) || '')) return;
+  if (e.repeat) return;
+  const k = e.key.toLowerCase();
+  if (k === 'w' || e.key === 'ArrowUp') { e.preventDefault(); startHoldDrive('FORWARD'); }
+  else if (k === 's' || e.key === 'ArrowDown') { e.preventDefault(); startHoldDrive('BACKWARD'); }
+  else if (k === 'a' || e.key === 'ArrowLeft') { e.preventDefault(); startHoldDrive('LEFT'); }
+  else if (k === 'd' || e.key === 'ArrowRight') { e.preventDefault(); startHoldDrive('RIGHT'); }
+  else if (e.key === ' ') { e.preventDefault(); manual('STOP'); }
+});
+document.addEventListener('keyup', (e) => {
+  const k = e.key.toLowerCase();
+  if ((k === 'w' || e.key === 'ArrowUp') && activeDriveCmd === 'FORWARD') { e.preventDefault(); stopHoldDrive(true); }
+  else if ((k === 's' || e.key === 'ArrowDown') && activeDriveCmd === 'BACKWARD') { e.preventDefault(); stopHoldDrive(true); }
+  else if ((k === 'a' || e.key === 'ArrowLeft') && activeDriveCmd === 'LEFT') { e.preventDefault(); stopHoldDrive(true); }
+  else if ((k === 'd' || e.key === 'ArrowRight') && activeDriveCmd === 'RIGHT') { e.preventDefault(); stopHoldDrive(true); }
+});
 
 function cameraProfile() {
-  const profiles = {low:{width:640,height:480,jpeg:0.72},hd:{width:1280,height:960,jpeg:0.88},
-    '720':{width:1280,height:720,jpeg:0.88},'1080':{width:1920,height:1080,jpeg:0.88}};
-  return profiles[document.getElementById('cameraQuality').value] || profiles['1080'];
+  const profiles = {low:{width:640,height:480,jpeg:0.70},hd:{width:1280,height:960,jpeg:0.80},
+    '720':{width:1280,height:720,jpeg:0.78},'1080':{width:1920,height:1080,jpeg:0.82}};
+  return profiles[document.getElementById('cameraQuality').value] || profiles['720'];
 }
 async function startPhoneCam() {
   try {
     if (stream) { stream.getTracks().forEach(t => t.stop()); stream = null; }
-    forceFullCapture = true; roiHint = null; lastFullCapture = 0;
+    forceFullCapture = true; roiHint = null; lastFullCapture = 0; lastPhoneOverlayAt = 0;
     const profile = cameraProfile();
     stream = await navigator.mediaDevices.getUserMedia({
       video: { facingMode: { ideal: 'environment' }, width: { ideal: profile.width },
@@ -926,23 +1217,27 @@ async function startPhoneCam() {
     });
     video.srcObject = stream;
     await video.play();
-    msg.textContent = `Camera ${video.videoWidth}×${video.videoHeight} đã bật. Giữ máy cố định; Reset và hiệu chuẩn lại nếu vừa đổi chất lượng.`;
-    if (timer) clearInterval(timer);
-    timer = setInterval(sendFrame, 160);
+    msg.textContent = `Camera ${video.videoWidth}×${video.videoHeight} đã bật.`;
+    if (timer) { clearTimeout(timer); timer = null; }
+    camRunning = true;
+    sendFrame();
   } catch (e) {
+    camRunning = false;
     msg.textContent = cameraError(e);
   }
 }
-
 function stopPhoneCam() {
+  camRunning = false;
   emergencyStop();
-  if (timer) { clearInterval(timer); timer = null; }
+  if (timer) { clearTimeout(timer); timer = null; }
   if (stream) { stream.getTracks().forEach(t => t.stop()); stream = null; }
-  msg.textContent = 'Đã tắt camera điện thoại.';
+  msg.textContent = 'Đã tắt camera.';
 }
-
 async function sendFrame() {
-  if (busy || !video.videoWidth) return;
+  if (!camRunning || busy || !video.videoWidth) {
+    if (camRunning && !busy) timer = setTimeout(sendFrame, 50);
+    return;
+  }
   busy = true;
   try {
     const captureStarted = performance.now();
@@ -953,23 +1248,26 @@ async function sendFrame() {
     const area = useROI ? roiHint : {x:0,y:0,width:fw,height:fh};
     canvas.width = area.width;
     canvas.height = area.height;
-    // Native pixels: this crops but never stretches/resizes the robot marker.
-    canvas.getContext('2d').drawImage(video,area.x,area.y,area.width,area.height,
-      0,0,area.width,area.height);
+    canvas.getContext('2d').drawImage(video,area.x,area.y,area.width,area.height,0,0,area.width,area.height);
     const blob = await new Promise(res => canvas.toBlob(res, 'image/jpeg', cameraProfile().jpeg));
     const metadata = {full_width:fw,full_height:fh,x:area.x,y:area.y,context_id:roiContext,
       frame_id:frameSequence++,acquisition_age_ms:performance.now()-captureStarted};
     if (!useROI) lastFullCapture = captureStarted;
-    // Avoid downloading a full preview for every ROI. The PC monitor is separate.
-    const r = await fetch('/api/frame'+(useROI ? '' : '?overlay=1'), {method:'POST',
+    const wantOverlay = !useROI && (captureStarted - lastPhoneOverlayAt >= 400);
+    if (wantOverlay) lastPhoneOverlayAt = captureStarted;
+    const r = await fetch('/api/frame'+(wantOverlay ? '?overlay=1' : ''), {method:'POST',
       headers:{'Content-Type':'image/jpeg','X-Frame-Metadata':JSON.stringify(metadata)},
       body:blob,signal:AbortSignal.timeout(4000)});
     const data = await r.json();
     if (r.ok) showStatus(data);
-    else {forceFullCapture=true;roiHint=null;msg.textContent = 'Lỗi ảnh camera: ' + (data.error_message || 'Hãy bật lại camera và kiểm tra kết nối.');}
-  } catch {forceFullCapture=true;roiHint=null;msg.textContent = 'Mất kết nối camera. Hãy kiểm tra Wi-Fi và tải lại trang.';}
-  finally { busy = false; }
+    else {forceFullCapture=true;roiHint=null;msg.textContent = 'Lỗi ảnh: ' + (data.error_message || 'Hãy bật lại camera.');}
+  } catch {forceFullCapture=true;roiHint=null;msg.textContent = 'Mất kết nối camera.';}
+  finally {
+    busy = false;
+    if (camRunning) timer = setTimeout(sendFrame, 15);
+  }
 }
+fetch('/api/state', {cache:'no-store'}).then(r => r.ok ? r.json() : null).then(showStatus).catch(() => {});
 window.addEventListener('pagehide', () => navigator.sendBeacon('/api/emergency_stop', '{}'));
 </script>
 </body>
@@ -991,6 +1289,7 @@ class PhoneHilServer:
         self.session = session
         self.use_https = cert_pair is not None
         self._server = ThreadingHTTPServer((host, port), self._make_handler())
+        self._server.daemon_threads = True
         if cert_pair is not None:
             ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
             ctx.load_cert_chain(certfile=str(cert_pair[0]), keyfile=str(cert_pair[1]))
@@ -1009,6 +1308,9 @@ class PhoneHilServer:
         session = self.session
 
         class HilHandler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+            timeout = 10.0
+
             def log_message(self, format: str, *args: Any) -> None:
                 logger.debug("PhoneHIL HTTP: " + format, *args)
 
@@ -1048,6 +1350,20 @@ class PhoneHilServer:
                         self._send_json(404, {"error": "no_frame"})
                     else:
                         self._send_bytes(200, jpg, "image/jpeg")
+                elif path == "/api/recording/latest":
+                    rec_path = session.latest_recording_path()
+                    if rec_path is None:
+                        self._send_json(404, {"error": "no_recording"})
+                    else:
+                        content_type = "video/mp4" if rec_path.suffix.lower() == ".mp4" else "video/x-msvideo"
+                        data = rec_path.read_bytes()
+                        self.send_response(200)
+                        self.send_header("Content-Type", content_type)
+                        self.send_header("Content-Length", str(len(data)))
+                        self.send_header("Content-Disposition", f'attachment; filename="{rec_path.name}"')
+                        self.send_header("Cache-Control", "no-store")
+                        self.end_headers()
+                        self.wfile.write(data)
                 else:
                     self._send_json(404, {"error": "not_found"})
 
@@ -1058,6 +1374,7 @@ class PhoneHilServer:
                     if path == "/api/emergency_stop":
                         stopped = session.emergency_stop()
                         discard_stop_body(self)
+                        self.close_connection = True
                         self._send_json(200, stopped)
                         return
                     raw = self._read_body()
@@ -1124,6 +1441,23 @@ class PhoneHilServer:
                         self._send_json(
                             200, session.start_ip_camera(str(body.get("source", "")).strip())
                         )
+                    elif path == "/api/record":
+                        if "recording" in body:
+                            val = body["recording"]
+                            if type(val) is not bool:
+                                raise ValueError("recording must be a JSON boolean")
+                            res = session.start_recording() if val else session.stop_recording()
+                        else:
+                            action = str(body.get("action", "toggle")).lower()
+                            if action == "start":
+                                res = session.start_recording()
+                            elif action == "stop":
+                                res = session.stop_recording()
+                            elif action == "toggle":
+                                res = session.toggle_recording()
+                            else:
+                                raise ValueError(f"Unsupported record action: {action}")
+                        self._send_json(200, res)
                     else:
                         self._send_json(404, {"error": "not_found"})
                 except FullFrameRequired as exc:

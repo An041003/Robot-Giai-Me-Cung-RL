@@ -22,8 +22,11 @@ class TrainingConfig:
     epsilon_min: float = 0.05
     epsilon_decay: float = 0.995
     wall_penalty: float = -5.0
+    exploring_starts: bool = False
 
     def __post_init__(self) -> None:
+        if type(self.exploring_starts) is not bool:
+            raise ValueError("exploring_starts must be a boolean")
         if any(type(v) is not int or v < 1 for v in (self.episodes, self.max_steps)):
             raise ValueError("episodes and max_steps must be positive integers")
         if type(self.seed) is not int:
@@ -83,16 +86,26 @@ def train_q_learning(
     epsilon_min: float = 0.05,
     epsilon_decay: float = 0.995,
     wall_penalty: float = -5.0,
+    exploring_starts: bool = False,
 ) -> TrainingResult:
     config = TrainingConfig(episodes, seed, max_steps, alpha, gamma, epsilon_start,
-                            epsilon_min, epsilon_decay, wall_penalty)
+                            epsilon_min, epsilon_decay, wall_penalty, exploring_starts)
     rng = random.Random(seed)
+    start_candidates = (
+        [(r, c) for r in range(maze.rows) for c in range(maze.cols)
+         if maze.is_free((r, c)) and (r, c) != maze.goal]
+        if exploring_starts else []
+    )
     q_values: QTable = {}
     epsilon = epsilon_start
     successes = 0
     history: list[EpisodeStats] = []
     for episode in range(1, episodes + 1):
-        current = maze.start
+        current = (
+            rng.choice(start_candidates)
+            if exploring_starts and start_candidates and (episode % 2 == 1)
+            else maze.start
+        )
         total_reward = 0.0
         collisions = 0
         steps = 0

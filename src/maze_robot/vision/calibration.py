@@ -103,6 +103,8 @@ class CalibrationConfig:
     board_margin_m: float = 0.0
     aruco_dict_name: str = "DICT_4X4_50"
     version: str = CALIBRATION_VERSION
+    marker_height_m: float = 0.0
+    camera_height_m: float | None = None
 
     def __post_init__(self) -> None:
         if self.version != CALIBRATION_VERSION:
@@ -117,6 +119,13 @@ class CalibrationConfig:
             raise ValueError("heading_offset_rad must be finite")
         if not math.isfinite(self.board_margin_m) or self.board_margin_m < 0:
             raise ValueError("board_margin_m must be finite and >= 0")
+        if not math.isfinite(self.marker_height_m) or self.marker_height_m < 0:
+            raise ValueError("marker_height_m must be finite and >= 0")
+        if self.camera_height_m is not None and (
+            not math.isfinite(self.camera_height_m)
+            or self.camera_height_m <= self.marker_height_m
+        ):
+            raise ValueError("camera_height_m must be finite and > marker_height_m")
         if self.aruco_dict_name not in SUPPORTED_ARUCO_DICTS:
             raise ValueError(f"Unsupported ArUco dictionary: {self.aruco_dict_name}")
         if len(self.corner_marker_ids) != 4 or len(set(self.corner_marker_ids)) != 4:
@@ -157,6 +166,8 @@ class CalibrationConfig:
             "heading_offset_rad": self.heading_offset_rad,
             "board_margin_m": self.board_margin_m,
             "aruco_dict_name": self.aruco_dict_name,
+            "marker_height_m": self.marker_height_m,
+            "camera_height_m": self.camera_height_m,
         }
 
     @classmethod
@@ -188,6 +199,9 @@ class CalibrationConfig:
                 heading_offset_rad=float(data.get("heading_offset_rad", 0.0)),
                 board_margin_m=float(data.get("board_margin_m", 0.0)),
                 aruco_dict_name=str(data.get("aruco_dict_name", "DICT_4X4_50")),
+                marker_height_m=float(data.get("marker_height_m", 0.0)),
+                camera_height_m=(None if data.get("camera_height_m") is None
+                                 else float(data["camera_height_m"])),
             )
         except (KeyError, TypeError, ValueError) as exc:
             raise ValueError(f"Invalid calibration data: {exc}") from exc
@@ -265,6 +279,8 @@ def calibrate_from_corner_markers(
     heading_offset_rad: float = 0.0,
     board_margin_m: float = 0.0,
     aruco_dict_name: str = "DICT_4X4_50",
+    marker_height_m: float = 0.0,
+    camera_height_m: float | None = None,
 ) -> CalibrationConfig:
     """Auto-calibrate maze board homography using 4 fixed corner ArUco markers (TL, TR, BR, BL)."""
     if image_bgr is None or image_bgr.size == 0 or image_bgr.ndim not in (2, 3):
@@ -287,6 +303,8 @@ def calibrate_from_corner_markers(
         heading_offset_rad=heading_offset_rad,
         board_margin_m=board_margin_m,
         aruco_dict_name=aruco_dict_name,
+        marker_height_m=marker_height_m,
+        camera_height_m=camera_height_m,
     )
 
 
@@ -338,6 +356,23 @@ def pixel_point_to_world(u: float, v: float, config: CalibrationConfig) -> tuple
     return float(world_pt[0]), float(world_pt[1])
 
 
+def _compensate_marker_height(
+    points: np.ndarray, config: CalibrationConfig, matrix: np.ndarray,
+) -> np.ndarray:
+    """Approximate floor projection by image center for an overhead camera.
+
+    Tilt/principal-point offsets require extrinsic calibration. The floor
+    homography and wall reconstruction remain unchanged.
+    """
+    if config.marker_height_m == 0.0 or config.camera_height_m is None:
+        return points
+    camera_xy = _apply_homography(matrix, np.array([
+        [config.image_width / 2, config.image_height / 2],
+    ]))[0]
+    scale = 1.0 - config.marker_height_m / config.camera_height_m
+    return camera_xy + scale * (points - camera_xy)
+
+
 def marker_to_world_pose(
     marker: DetectedMarker,
     config: CalibrationConfig,
@@ -351,6 +386,7 @@ def marker_to_world_pose(
     matrix = compute_homography_px_to_world(config)
     pts_px = np.asarray(marker.corners_uv, dtype=np.float64)
     mapped = _apply_homography(matrix, pts_px)
+    mapped = _compensate_marker_height(mapped, config, matrix)
     center_world = mapped.mean(axis=0)
     # Rectify the entire square before computing its center and forward edge.
     # A shifted copy of a perspective edge does not have the same world direction.
@@ -400,6 +436,7 @@ def pixel_pose_to_world(
         dtype=np.float64,
     )
     mapped = _apply_homography(matrix, pts)
+    mapped = _compensate_marker_height(mapped, config, matrix)
     center_w, front_w = mapped[0], mapped[1]
     theta = _normalize_angle(
         math.atan2(float(front_w[1] - center_w[1]), float(front_w[0] - center_w[0]))

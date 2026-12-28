@@ -21,3 +21,12 @@ Không ghi credential hay địa chỉ thiết bị riêng vào bản công khai
 Chi tiết packet và safety: `docs/PHYSICAL_EXPERIMENTS.md`.
 
 `mazes/complex_15x15.txt` là mê cung mẫu phức tạp chuẩn lưới `15×15` (tham khảo bố cục mê cung kiểm thử nhiều nhánh/xoắn ốc, có đường đi ngắn nhất 46 bước) dùng được trực tiếp trong CLI (`--maze configs/mazes/complex_15x15.txt`), `arena`, `hil-server` và chọn nhanh trên giao diện Streamlit.
+
+`hardware_esp8266.example.json` là mẫu bật Wi-Fi cho thiết bị thật, endpoint
+`http://mazerobot.local`; chỉ dùng khi chủ động chọn qua `--hardware`.
+Sao chép thành `hardware_esp8266.local.json` trước khi điền địa chỉ mạng riêng.
+`real_robot_9x9.json` giữ schema `read_eval_config`, tách profile động học và
+controller khỏi benchmark Phần A. Tham số tốc độ là ước lượng ban đầu, chờ đo.
+`mazes/physical_9x9.txt` là thiết kế 32 ô tường, 18 bước tối ưu, không cần
+viền tường kín. File in, policy offline và quy trình đo ở
+[REAL_ROBOT_9X9.md](../docs/REAL_ROBOT_9X9.md).

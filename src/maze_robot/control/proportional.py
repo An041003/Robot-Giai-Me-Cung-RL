@@ -9,6 +9,7 @@ from enum import Enum
 class Command(str, Enum):
     STOP = "STOP"
     FORWARD = "FORWARD"
+    BACKWARD = "BACKWARD"
     LEFT = "LEFT"
     RIGHT = "RIGHT"
 

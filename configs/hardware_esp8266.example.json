@@ -1,0 +1,17 @@
+{
+  "mode": "wifi",
+  "endpoint_url": "http://mazerobot.local",
+  "serial_port": "",
+  "baud_rate": 115200,
+  "timeout_s": 2.5,
+  "max_speed_ratio": 0.65,
+  "max_pulse_s": 0.6,
+  "settle_time_s": 0.25,
+  "hardware_enabled": true,
+  "command_map": {
+    "FORWARD": "F",
+    "LEFT": "L",
+    "RIGHT": "R",
+    "STOP": "S"
+  }
+}

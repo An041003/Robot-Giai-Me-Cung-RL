@@ -91,9 +91,9 @@ class RobotState2D:
 
 
 class KinematicRobotSim:
-    """Continuous 2D robot executing timed FORWARD/LEFT/RIGHT/STOP pulses inside a maze."""
+    """Continuous 2D robot executing timed FORWARD/BACKWARD/LEFT/RIGHT/STOP pulses inside a maze."""
 
-    VALID_COMMANDS = frozenset({"STOP", "FORWARD", "LEFT", "RIGHT"})
+    VALID_COMMANDS = frozenset({"STOP", "FORWARD", "BACKWARD", "LEFT", "RIGHT"})
 
     def __init__(self, maze: MazeMap, config: KinematicConfig | None = None) -> None:
         self.maze = maze
@@ -238,7 +238,8 @@ class KinematicRobotSim:
         active_dt = min(dt_s, self._remaining_s)
         self._remaining_s = max(0.0, self._remaining_s - dt_s)
 
-        if self._active_cmd == "FORWARD":
+        if self._active_cmd in ("FORWARD", "BACKWARD"):
+            move_sign = 1.0 if self._active_cmd == "FORWARD" else -1.0
             noise = (
                 self._rng.gauss(0.0, self.config.linear_noise_std)
                 if self.config.linear_noise_std > 0
@@ -250,8 +251,8 @@ class KinematicRobotSim:
             substeps = max(1, math.ceil(dist / max(0.005, self.config.robot_radius_m * 0.25)))
             step_dist = dist / substeps
             for _ in range(substeps):
-                nx = self._x_m + math.cos(self._theta_rad) * step_dist
-                ny = self._y_m + math.sin(self._theta_rad) * step_dist
+                nx = self._x_m + move_sign * math.cos(self._theta_rad) * step_dist
+                ny = self._y_m + move_sign * math.sin(self._theta_rad) * step_dist
                 if self._collides(nx, ny):
                     self._collisions += 1
                     self._active_cmd = "STOP"

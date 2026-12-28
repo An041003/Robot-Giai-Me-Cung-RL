@@ -91,10 +91,11 @@ class HardwareConfig:
             raise ValueError("settle_time_s must be finite and >= 0")
         if type(self.baud_rate) is not int or self.baud_rate <= 0:
             raise ValueError("baud_rate must be a positive integer")
-        if (set(self.command_map) != {c.value for c in Command}
+        required_keys = {"FORWARD", "LEFT", "RIGHT", "STOP"}
+        if (not (required_keys <= set(self.command_map) <= {c.value for c in Command})
                 or any(not isinstance(v, str) or not v or not v.isascii()
                        or any(ch in v for ch in ",\r\n") for v in self.command_map.values())):
-            raise ValueError("command_map requires four non-empty ASCII tokens without separators")
+            raise ValueError("command_map requires valid non-empty ASCII tokens without separators")
         if self.mode in ("virtual_arena", "wifi"):
             parsed = urllib.parse.urlparse(self.endpoint_url)
             if parsed.scheme not in ("http", "https") or not parsed.hostname:
@@ -299,7 +300,8 @@ class SerialTransport:
         )
 
     def _format_line(self, cmd: TimedCommand) -> bytes:
-        token = self.config.command_map.get(cmd.command.value, cmd.command.value)
+        default_token = "B" if cmd.command == Command.BACKWARD else cmd.command.value
+        token = self.config.command_map.get(cmd.command.value, default_token)
         duration_ms = round(cmd.duration_s * 1000.0)
         return f"{token},{cmd.speed_ratio:.2f},{duration_ms},{cmd.seq}\n".encode("ascii")
 

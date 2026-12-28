@@ -255,3 +255,7 @@ PYTHONPATH=src python -m unittest discover -s tests -p test_maze.py -v
 **Không tải được packages:** thử trên máy có mạng/PyPI truy cập được; không đổi Python system packages, không dùng quyền admin toàn hệ thống. **Pygame không mở cửa sổ:** chạy trên desktop có display server, hoặc chọn `python -m maze_robot sim`. **OpenCV ArUco thiếu:** dùng `opencv-contrib-python`, không cài chồng `opencv-python` cùng môi trường.
 
 Nguồn định hướng nằm trong thư mục `reports/` (`reports/bao_cao_robot_me_cung_v2_diagram.pdf`). Các quyết định chia module, cấu trúc code, màn test là **đề xuất hiện thực hóa**, không phải thông số phần cứng đã được xác nhận trong báo cáo.
+
+Robot vật lý 9×9 có profile riêng, công cụ in bạt/marker A4 và đo tốc độ:
+[Hướng dẫn vận hành 9×9](docs/REAL_ROBOT_9X9.md). Bộ benchmark Phần A và
+hardware mặc định giữ nguyên; kết quả kiểm thử PC không thay nghiệm thu vật lý.

@@ -218,6 +218,58 @@ class ClosedLoopAndPhoneHilTest(unittest.TestCase):
                     exported = json.loads(resp.read().decode("utf-8"))
                 self.assertGreaterEqual(len(exported["telemetry"]), 1)
 
+    def test_backward_command_and_stall_auto_backup(self) -> None:
+        from maze_robot.hardware.transports import ShadowTransport
+        from maze_robot.sim.kinematics import KinematicRobotSim
+        from maze_robot.vision.calibration import WorldPoseEstimate
+
+        # 1. KinematicRobotSim supports BACKWARD opposite to FORWARD.
+        sim = KinematicRobotSim(self.maze)
+        start_state = sim.reset(heading_rad=0.0)
+        fwd = sim.run_pulse("FORWARD", speed_ratio=0.4, duration_s=0.2)
+        bwd = sim.run_pulse("BACKWARD", speed_ratio=0.4, duration_s=0.2)
+        self.assertGreater(fwd.x_m, start_state.x_m)
+        self.assertAlmostEqual(bwd.x_m, start_state.x_m, places=3)
+
+        # 2. ClosedLoopNavigator automatically issues BACKWARD after stall_max_attempts stuck FORWARD pulses.
+        from maze_robot.planning.bfs import shortest_path
+        from maze_robot.sim.kinematics import cell_center_world
+        import math
+
+        _, cal = VirtualArenaEngine(self.maze).render_frame()
+        shadow = ShadowTransport()
+        cfg = ClosedLoopConfig(
+            stall_max_attempts=2,
+            stall_min_progress_m=0.015,
+            stall_min_turn_rad=0.08,
+            backup_pulse_s=0.25,
+            settle_time_s=0.0,
+            max_pulse_s=0.3,
+        )
+        nav = ClosedLoopNavigator(self.maze, cal, shadow, config=cfg, planner="bfs")
+        sx, sy = cell_center_world(self.maze, self.maze.start, cal.cell_size_m)
+        nxt_cell = shortest_path(self.maze)[1]
+        tx, ty = cell_center_world(self.maze, nxt_cell, cal.cell_size_m)
+        heading = math.atan2(ty - sy, tx - sx)
+        stuck_pose = WorldPoseEstimate(x_m=sx, y_m=sy, theta_rad=heading, age_seconds=0.0)
+        t1 = nav.process_pose(stuck_pose, now_s=0.0, auto_actuate=True)
+        t2 = nav.process_pose(stuck_pose, now_s=1.0, auto_actuate=True)
+        t3 = nav.process_pose(stuck_pose, now_s=2.0, auto_actuate=True)
+        self.assertEqual(t1.command, Command.FORWARD.value)
+        self.assertEqual(t2.command, Command.FORWARD.value)
+        self.assertEqual(t3.command, Command.BACKWARD.value)
+        self.assertEqual(t3.reason, "stuck_backup")
+        self.assertGreaterEqual(t3.recoveries, 1)
+
+        # 3. Manual HTTP API accepts BACKWARD command.
+        session = HilSession(self.maze, HardwareConfig(mode="mock"), planner="bfs")
+        with PhoneHilServer(session, host="127.0.0.1", port=0) as hil_srv:
+            base = hil_srv.url(host_override="127.0.0.1")
+            res = _post_json(
+                f"{base}/api/manual", {"cmd": "BACKWARD", "speed": 0.4, "duration_ms": 150}
+            )
+            self.assertEqual(res["sent"]["cmd"], "BACKWARD")
+
 
 if __name__ == "__main__":
     unittest.main()
